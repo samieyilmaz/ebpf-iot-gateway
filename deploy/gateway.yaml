@@ -1,0 +1,97 @@
+# iotgwd configuration of the appliance (the Raspberry Pi gateway).
+# It restricts outbound traffic and protects the daemon itself: before using it
+# on another machine, check net.egress and host.enforce.
+stats_interval_sec: 5
+log_file: ""            # empty -> stdout (JSON lines)
+stats_csv: ""           # e.g. /var/log/iotgw/stats.csv for experiments
+
+net:
+  enabled: true
+  interface: eth0       # WAN-facing interface (ingress is filtered)
+  xdp_mode: auto        # auto (native, fall back to generic) | native | generic | tc (TC ingress, for comparison)
+  allowlist:            # never rate limited (management host, etc.)
+    - 127.0.0.0/8
+  blocklist:            # always dropped
+    - 203.0.113.0/24    # TEST-NET-3, example
+  rate_limit:
+    enabled: true
+    total_pps: 20000    # per source, all packets
+    syn_pps: 200        # per source, TCP SYN without ACK
+    udp_pps: 5000       # per source
+    icmp_pps: 50        # per source
+  port_scan:            # > ports distinct dst ports (TCP SYN, UDP < 32768) per source
+    ports: 20
+    window_sec: 10
+  auth_bruteforce:      # > connections new TCP connections to login ports per source
+    connections: 10
+    window_sec: 60
+    ports: [22, 23, 2323]
+  block_duration_sec: 30  # 0 -> only drop the excess, do not block the source
+  egress:                 # outbound allow-list policy (TC egress), IPv4
+    enabled: true
+    interfaces: [eth0, wlan0]   # every uplink (wlan0 has the default route)
+    allow:                # destinations the gateway/host may reach; everything
+      - 192.168.0.0/24    # else is dropped (loopback/multicast/broadcast exempt):
+      - 192.168.100.0/24  # the two local networks (management, DNS, DHCP)
+      - 162.159.200.1/32  # time.cloudflare.com (NTP; the Pi has no clock battery)
+      - 162.159.200.123/32
+  dns:                    # drop outbound DNS queries for these domains (TC egress)
+    enabled: false
+    blocklist:
+      - malware.example
+      - c2.example.net
+
+host:
+  enabled: true
+  probes:
+    exec: true
+    open: true
+    connect: true
+    privesc: true
+    ptrace: true
+    module: true
+  watched_files:        # exact absolute paths
+    - /etc/shadow
+    - /etc/sudoers
+    - /etc/passwd
+    - /root/.ssh/authorized_keys
+    - /etc/mosquitto/passwd
+  suspicious_exec_dirs:
+    - /tmp/
+    - /dev/shm/
+    - /var/tmp/
+  # A process is marked suspicious when its binary/script is under a directory
+  # above, is fileless (memfd or deleted file), is started by a network service
+  # below or (mark_untrusted_binaries) was not installed by the package manager
+  # (not owned by root, or group/world writable). Children inherit the mark.
+  # With BPF LSM this is judged on the kernel-resolved file, before it runs.
+  network_services:       # at most 8; not sshd, which starts login shells
+    - /usr/sbin/mosquitto
+    - /usr/sbin/avahi-daemon
+    - /usr/sbin/rpcbind
+  mark_untrusted_binaries: true
+  trusted_exec_dirs: []   # exempt prefixes (max 4, shorter than 64 chars)
+  log_all_exec: false
+  log_all_connect: false  # false: connect() is filtered in the kernel (suspicious processes only)
+  trusted_exe:            # change to root and reads of watched files expected
+    - /usr/bin/sudo         # (matched by executable path, not name; writes still alert)
+    - /usr/bin/su
+    - /usr/sbin/unix_chkpwd
+    - /usr/lib/openssh/sshd-session
+    - /usr/lib/openssh/sshd-auth
+  enforce:                  # BPF LSM: deny instead of only observing. Needs a kernel
+    enabled: true           # with BPF LSM active ("bpf" in /sys/kernel/security/lsm);
+                            # otherwise a warning is logged and the daemon only observes.
+    # restrictions on processes marked suspicious:
+    network: true           # no connect()/sendto()/raw or packet sockets: no packet leaves
+    ptrace: true            # cannot ptrace-attach or write other processes' memory
+    watched_files: true     # cannot open watched_files at all
+    # apply to every process (off by default in the daemon):
+    exec_from_writable_dir: true   # refuse to exec anything under suspicious_exec_dirs
+    self_protect: true      # nobody can signal/ptrace iotgwd or change eBPF state
+                            # (detach links, edit maps, load programs); iotgwd then
+                            # stops only via Ctrl-C on its own terminal or a reboot
+
+policy:
+  auto_block_c2: true         # suspicious process connects out -> block remote IP in XDP
+  c2_block_duration_sec: 0    # 0 = until daemon restart
