@@ -1,0 +1,26 @@
+# iotgwd on the appliance. Installed by deploy/appliance/install_service.sh.
+[Unit]
+Description=iotgwd eBPF security gateway
+# Only the interfaces have to exist; the network itself stays blocked by
+# iotgwd-bootlock.service until this unit reports ready.
+Wants=sys-subsystem-net-devices-eth0.device sys-subsystem-net-devices-wlan0.device
+After=sys-subsystem-net-devices-eth0.device sys-subsystem-net-devices-wlan0.device
+After=iotgwd-bootlock.service
+StartLimitIntervalSec=0
+# "systemctl stop/restart" is refused; to change something:
+#   sudo systemctl disable iotgwd iotgwd-bootlock && sudo reboot
+RefuseManualStop=yes
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30
+ExecStart=/usr/local/sbin/iotgwd -c /etc/iotgw/gateway.yaml
+ExecStartPost=-/usr/sbin/nft delete table inet iotgw_boot
+# NTP attempts failed while the network was blocked: retry now, not minutes later
+ExecStartPost=-/usr/bin/systemctl --no-block try-restart systemd-timesyncd
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

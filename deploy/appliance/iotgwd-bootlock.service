@@ -1,0 +1,15 @@
+[Unit]
+Description=Block all network traffic until iotgwd is ready
+DefaultDependencies=no
+After=systemd-modules-load.service local-fs.target
+Before=network-pre.target shutdown.target
+Wants=network-pre.target iotgwd-bootlock-release.timer
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/iotgw/bootlock.nft
+
+[Install]
+WantedBy=sysinit.target

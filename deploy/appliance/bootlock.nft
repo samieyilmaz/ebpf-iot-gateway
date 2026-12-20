@@ -1,0 +1,19 @@
+# Temporary boot firewall: nothing gets in or out until iotgwd has attached its
+# filters (then iotgwd.service deletes this table).
+table inet iotgw_boot
+delete table inet iotgw_boot
+table inet iotgw_boot {
+    chain in {
+        type filter hook input priority -300; policy drop;
+        iif "lo" accept
+        udp sport 67 udp dport 68 accept
+    }
+    chain out {
+        type filter hook output priority -300; policy drop;
+        oif "lo" accept
+        udp sport 68 udp dport 67 accept
+    }
+    chain forward {
+        type filter hook forward priority -300; policy drop;
+    }
+}

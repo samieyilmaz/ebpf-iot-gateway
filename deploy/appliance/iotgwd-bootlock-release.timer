@@ -1,0 +1,8 @@
+# Safety net: if iotgwd never becomes ready, open the network anyway instead of
+# locking the appliance out (fail-open, a deliberate choice).
+[Unit]
+Description=Release the boot firewall if iotgwd did not
+
+[Timer]
+OnBootSec=90
+AccuracySec=1

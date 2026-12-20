@@ -1,0 +1,6 @@
+[Unit]
+Description=Release the boot firewall (safety net)
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/sbin/nft delete table inet iotgw_boot
