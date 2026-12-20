@@ -1,0 +1,12 @@
+# all build outputs (gateway and kernel) live here
+build/
+compile_commands.json
+.cache/
+*.o
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# editor settings
+.vscode/
