@@ -1,0 +1,286 @@
+diff --git a/drivers/net/ethernet/broadcom/genet/bcmgenet.c b/drivers/net/ethernet/broadcom/genet/bcmgenet.c
+index 80a4b21e5..e0f128e66 100644
+--- a/drivers/net/ethernet/broadcom/genet/bcmgenet.c
++++ b/drivers/net/ethernet/broadcom/genet/bcmgenet.c
+@@ -38,6 +38,9 @@
+ #include <linux/platform_data/bcmgenet.h>
+ 
+ #include <linux/unaligned.h>
++#include <linux/bpf.h>
++#include <linux/bpf_trace.h>
++#include <linux/filter.h>
+ 
+ #include "bcmgenet.h"
+ 
+@@ -2292,6 +2295,42 @@ static int bcmgenet_rx_refill(struct bcmgenet_rx_ring *ring,
+ 	return 0;
+ }
+ 
++/* Run the attached XDP program on one received frame.
++ * Returns the verdict; XDP_PASS means the caller should build an skb,
++ * any other value means the frame is consumed (dropped or redirected)
++ * and only XDP_DROP requires the caller to recycle the page.
++ */
++static u32 bcmgenet_run_xdp(struct bcmgenet_rx_ring *ring,
++			    struct bpf_prog *prog, struct xdp_buff *xdp,
++			    bool *xdp_flush)
++{
++	struct bcmgenet_priv *priv = ring->priv;
++	u32 act;
++
++	act = bpf_prog_run_xdp(prog, xdp);
++
++	switch (act) {
++	case XDP_PASS:
++		return XDP_PASS;
++	case XDP_REDIRECT:
++		if (unlikely(xdp_do_redirect(priv->dev, xdp, prog)))
++			break;
++		*xdp_flush = true;
++		return XDP_REDIRECT;
++	default:
++		bpf_warn_invalid_xdp_action(priv->dev, prog, act);
++		fallthrough;
++	case XDP_TX:		/* transmit not implemented yet */
++	case XDP_ABORTED:
++		trace_xdp_exception(priv->dev, prog, act);
++		break;
++	case XDP_DROP:
++		break;
++	}
++
++	return XDP_DROP;
++}
++
+ /* bcmgenet_desc_rx - descriptor based rx process.
+  * this could be called from bottom half, or from NAPI polling method.
+  */
+@@ -2310,6 +2349,8 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
+ 	unsigned int bytes_processed = 0;
+ 	unsigned int p_index, mask;
+ 	unsigned int discards;
++	struct bpf_prog *xdp_prog;
++	bool xdp_flush = false;
+ 
+ 	/* Clear status before servicing to reduce spurious interrupts */
+ 	mask = 1 << (UMAC_IRQ1_RX_INTR_SHIFT + ring->index);
+@@ -2338,12 +2379,16 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
+ 	netif_dbg(priv, rx_status, dev,
+ 		  "RDMA: rxpkttoprocess=%d\n", rxpkttoprocess);
+ 
++	xdp_prog = READ_ONCE(priv->xdp_prog);
++
+ 	while ((rxpktprocessed < rxpkttoprocess) &&
+ 	       (rxpktprocessed < budget)) {
+ 		unsigned int rx_offset, rx_size;
+ 		struct status_64 *status;
+ 		struct page *rx_page;
+ 		void *hard_start;
++		void *data;
++		unsigned int dlen;
+ 		__be16 rx_csum;
+ 
+ 		cb = &priv->rx_cbs[ring->read_ptr];
+@@ -2374,6 +2419,12 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
+ 		dma_flag = dma_length_status & 0xffff;
+ 		len = dma_length_status >> DMA_BUFLENGTH_SHIFT;
+ 
++		/* Capture the RX checksum before XDP runs: an XDP program may
++		 * use the RSB area as headroom (xdp_adjust_head) and overwrite
++		 * the status block.
++		 */
++		rx_csum = (__force __be16)(status->rx_csum & 0xffff);
++
+ 		netif_dbg(priv, rx_status, dev,
+ 			  "%s:p_ind=%d c_ind=%d read_ptr=%d len_stat=0x%08x\n",
+ 			  __func__, p_index, ring->c_index,
+@@ -2427,9 +2478,39 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
+ 			goto next;
+ 		} /* error packet */
+ 
+-		/* Build SKB from the page - data starts at hard_start,
+-		 * frame begins after RSB(64) + pad(2) = 66 bytes.
++		/* Frame payload begins after RSB(64) + pad(2) = 66 bytes. */
++		data = hard_start + GENET_RSB_PAD;
++		dlen = len - GENET_RSB_PAD;
++
++		/* Run native XDP before building the skb. The RSB area ahead of
++		 * the frame serves as XDP headroom; the status block has already
++		 * been consumed into locals above.
+ 		 */
++		if (xdp_prog) {
++			struct xdp_buff xdp;
++			u32 act;
++
++			xdp_init_buff(&xdp, GENET_RX_BUF_SIZE, &ring->xdp_rxq);
++			xdp_prepare_buff(&xdp, hard_start, GENET_RSB_PAD, dlen,
++					 false);
++
++			act = bcmgenet_run_xdp(ring, xdp_prog, &xdp, &xdp_flush);
++			if (act != XDP_PASS) {
++				/* DROP must recycle; REDIRECT already consumed
++				 * the page via the redirect core.
++				 */
++				if (act == XDP_DROP)
++					page_pool_put_full_page(ring->page_pool,
++								rx_page, true);
++				goto next;
++			}
++
++			/* Honour any head/tail adjustment the program made. */
++			data = xdp.data;
++			dlen = xdp.data_end - xdp.data;
++		}
++
++		/* Build SKB from the page starting at hard_start. */
+ 		skb = napi_build_skb(hard_start, rx_size);
+ 		if (unlikely(!skb)) {
+ 			BCMGENET_STATS64_INC(stats, dropped);
+@@ -2440,17 +2521,18 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
+ 
+ 		skb_mark_for_recycle(skb);
+ 
+-		/* Reserve the RSB + pad, then set the data length */
+-		skb_reserve(skb, GENET_RSB_PAD);
+-		__skb_put(skb, len - GENET_RSB_PAD);
++		/* Reserve headroom up to the (possibly XDP-adjusted) data
++		 * pointer, then set the payload length.
++		 */
++		skb_reserve(skb, data - hard_start);
++		__skb_put(skb, dlen);
+ 
+ 		if (priv->crc_fwd_en) {
+ 			skb_trim(skb, skb->len - ETH_FCS_LEN);
+ 		}
+ 
+-		/* Set up checksum offload */
++		/* Set up checksum offload (rx_csum captured before XDP) */
+ 		if (dev->features & NETIF_F_RXCSUM) {
+-			rx_csum = (__force __be16)(status->rx_csum & 0xffff);
+ 			if (rx_csum) {
+ 				skb->csum = (__force __wsum)ntohs(rx_csum);
+ 				skb->ip_summed = CHECKSUM_COMPLETE;
+@@ -2487,6 +2569,9 @@ static unsigned int bcmgenet_desc_rx(struct bcmgenet_rx_ring *ring,
+ 		bcmgenet_rdma_ring_writel(priv, ring->index, ring->c_index, RDMA_CONS_INDEX);
+ 	}
+ 
++	if (xdp_flush)
++		xdp_do_flush();
++
+ 	ring->dim.bytes = bytes_processed;
+ 	ring->dim.packets = rxpktprocessed;
+ 
+@@ -2843,6 +2928,20 @@ static int bcmgenet_init_rx_ring(struct bcmgenet_priv *priv,
+ 	/* Initialize Rx NAPI */
+ 	netif_napi_add(priv->dev, &ring->napi, bcmgenet_rx_poll);
+ 
++	/* Register XDP RXQ info bound to the page_pool memory model, so
++	 * native XDP (page recycling and XDP_REDIRECT) works on this ring.
++	 */
++	ret = xdp_rxq_info_reg(&ring->xdp_rxq, priv->dev, index,
++			       ring->napi.napi_id);
++	if (ret)
++		return ret;
++	ret = xdp_rxq_info_reg_mem_model(&ring->xdp_rxq, MEM_TYPE_PAGE_POOL,
++					 ring->page_pool);
++	if (ret) {
++		xdp_rxq_info_unreg(&ring->xdp_rxq);
++		return ret;
++	}
++
+ 	bcmgenet_rdma_ring_writel(priv, index, 0, RDMA_PROD_INDEX);
+ 	bcmgenet_rdma_ring_writel(priv, index, 0, RDMA_CONS_INDEX);
+ 	bcmgenet_rdma_ring_writel(priv, index,
+@@ -3037,6 +3136,8 @@ static void bcmgenet_destroy_rx_page_pools(struct bcmgenet_priv *priv)
+ 
+ 	for (i = 0; i <= priv->hw_params->rx_queues; ++i) {
+ 		ring = &priv->rx_rings[i];
++		if (xdp_rxq_info_is_reg(&ring->xdp_rxq))
++			xdp_rxq_info_unreg(&ring->xdp_rxq);
+ 		if (ring->page_pool) {
+ 			page_pool_destroy(ring->page_pool);
+ 			ring->page_pool = NULL;
+@@ -3763,6 +3864,33 @@ static int bcmgenet_change_carrier(struct net_device *dev, bool new_carrier)
+ 	return 0;
+ }
+ 
++static int bcmgenet_xdp_setup(struct net_device *dev, struct bpf_prog *prog)
++{
++	struct bcmgenet_priv *priv = netdev_priv(dev);
++	struct bpf_prog *old_prog;
++
++	/* The RX buffer layout is identical with and without an XDP program
++	 * (the RSB area is reused as XDP headroom), so the program can be
++	 * swapped live without reallocating RX buffers. The old program is
++	 * freed after an RCU grace period via bpf_prog_put().
++	 */
++	old_prog = xchg(&priv->xdp_prog, prog);
++	if (old_prog)
++		bpf_prog_put(old_prog);
++
++	return 0;
++}
++
++static int bcmgenet_xdp(struct net_device *dev, struct netdev_bpf *bpf)
++{
++	switch (bpf->command) {
++	case XDP_SETUP_PROG:
++		return bcmgenet_xdp_setup(dev, bpf->prog);
++	default:
++		return -EINVAL;
++	}
++}
++
+ static const struct net_device_ops bcmgenet_netdev_ops = {
+ 	.ndo_open		= bcmgenet_open,
+ 	.ndo_stop		= bcmgenet_close,
+@@ -3774,6 +3902,7 @@ static const struct net_device_ops bcmgenet_netdev_ops = {
+ 	.ndo_set_features	= bcmgenet_set_features,
+ 	.ndo_get_stats64	= bcmgenet_get_stats64,
+ 	.ndo_change_carrier	= bcmgenet_change_carrier,
++	.ndo_bpf		= bcmgenet_xdp,
+ };
+ 
+ /* GENET hardware parameters/characteristics */
+@@ -4078,6 +4207,11 @@ static int bcmgenet_probe(struct platform_device *pdev)
+ 	dev->hw_features |= dev->features;
+ 	dev->vlan_features |= dev->features;
+ 
++	/* Advertise native XDP support (PASS/DROP/ABORTED + REDIRECT).
++	 * XDP_TX / ndo_xdp_xmit are not implemented yet.
++	 */
++	dev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT;
++
+ 	netdev_sw_irq_coalesce_default_on(dev);
+ 
+ 	/* Request the WOL interrupt and advertise suspend if available */
+diff --git a/drivers/net/ethernet/broadcom/genet/bcmgenet.h b/drivers/net/ethernet/broadcom/genet/bcmgenet.h
+index e48ce39d3..2320bfee4 100644
+--- a/drivers/net/ethernet/broadcom/genet/bcmgenet.h
++++ b/drivers/net/ethernet/broadcom/genet/bcmgenet.h
+@@ -16,6 +16,7 @@
+ #include <linux/dim.h>
+ #include <linux/ethtool.h>
+ #include <net/page_pool/helpers.h>
++#include <net/xdp.h>
+ 
+ #include "../unimac.h"
+ 
+@@ -580,6 +581,7 @@ struct bcmgenet_rx_ring {
+ 	u32		rx_max_coalesced_frames;
+ 	u32		rx_coalesce_usecs;
+ 	struct page_pool *page_pool;
++	struct xdp_rxq_info xdp_rxq;
+ 	struct bcmgenet_priv *priv;
+ };
+ 
+@@ -619,6 +621,9 @@ struct bcmgenet_priv {
+ 
+ 	struct bcmgenet_rx_ring rx_rings[GENET_MAX_MQ_CNT + 1];
+ 
++	/* XDP program attached via ndo_bpf (native XDP) */
++	struct bpf_prog *xdp_prog;
++
+ 	/* other misc variables */
+ 	const struct bcmgenet_hw_params *hw_params;
+ 	u32 flags;
