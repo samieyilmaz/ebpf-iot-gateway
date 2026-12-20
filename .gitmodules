@@ -1,0 +1,6 @@
+[submodule "kernel/linux"]
+	path = kernel/linux
+	url = https://github.com/raspberrypi/linux.git
+	branch = rpi-6.18.y
+	shallow = true
+	ignore = dirty
