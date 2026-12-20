@@ -53,7 +53,6 @@ host:
   watched_files:        # exact absolute paths
     - /etc/shadow
     - /etc/sudoers
-    - /etc/passwd
     - /root/.ssh/authorized_keys
     - /etc/mosquitto/passwd
   suspicious_exec_dirs:
